@@ -1,8 +1,10 @@
 ﻿from datetime import datetime, timedelta, timezone
 from uuid import UUID, uuid4
 
-from sqlalchemy import select
 from sqlalchemy.orm import Session
+from sqlalchemy import select, update
+
+from app.models.document_index_generation import DocumentIndexGeneration
 
 from app.models.document import Document
 from app.models.processing_job import DocumentProcessingJob
@@ -585,6 +587,262 @@ def schedule_document_processing_retry(
         )
 
         db.add(outbox_record)
+        db.commit()
+
+        return job
+
+    except Exception:
+        db.rollback()
+        raise
+
+def complete_document_indexing(
+    db: Session,
+    *,
+    processing_job_id: UUID,
+    generation_id: UUID,
+) -> DocumentProcessingJob | None:
+    """
+    Atomically activate a verified index generation and complete
+    its processing job.
+
+    The previous active generation is retired only in the same
+    transaction that activates the replacement.
+    """
+
+    try:
+        # -----------------------------------------------------
+        # 1. Lock and validate the processing job
+        # -----------------------------------------------------
+
+        job_statement = (
+            select(DocumentProcessingJob)
+            .where(
+                DocumentProcessingJob.id == processing_job_id,
+            )
+            .with_for_update()
+        )
+
+        job = db.scalar(job_statement)
+
+        if job is None:
+            db.rollback()
+            return None
+
+        if job.status != "processing":
+            raise ValueError(
+                "Processing job is not in processing state"
+            )
+
+        # -----------------------------------------------------
+        # 2. Lock and validate its document
+        # -----------------------------------------------------
+
+        document_statement = (
+            select(Document)
+            .where(
+                Document.id == job.document_id,
+            )
+            .with_for_update()
+        )
+
+        document = db.scalar(document_statement)
+
+        if document is None:
+            db.rollback()
+            return None
+
+        if document.status != "processing":
+            raise ValueError(
+                "Document is not in processing state"
+            )
+
+        if (
+            document.sanitization_status != "sanitized"
+            or not document.sanitized_storage_key
+            or not document.sanitized_content_sha256
+            or not document.sanitization_policy_version
+            or not document.sanitization_completed_at
+            or not document.validation_version
+        ):
+            raise ValueError(
+                "Verified sanitized artifact is required for indexing completion"
+            )
+
+        # -----------------------------------------------------
+        # 3. Lock and validate the staged generation
+        # -----------------------------------------------------
+
+        generation_statement = (
+            select(DocumentIndexGeneration)
+            .where(
+                DocumentIndexGeneration.id == generation_id,
+            )
+            .with_for_update()
+        )
+
+        generation = db.scalar(generation_statement)
+
+        if generation is None:
+            raise ValueError(
+                "Verified index generation is unavailable"
+            )
+
+        if (
+            generation.document_id != document.id
+            or generation.processing_job_id != job.id
+        ):
+            raise ValueError(
+                "Index generation does not belong to this processing job"
+            )
+
+        if (
+            generation.status != "verified"
+            or generation.verified_at is None
+        ):
+            raise ValueError(
+                "Index generation has not passed verification"
+            )
+
+        if (
+            generation.sanitization_policy_version
+            != document.sanitization_policy_version
+            or generation.validation_version
+            != document.validation_version
+        ):
+            raise ValueError(
+                "Index generation sanitization versions do not match"
+            )
+
+        # -----------------------------------------------------
+        # 4. Retire the previous active generation
+        # -----------------------------------------------------
+
+        now = datetime.now(timezone.utc)
+
+        db.execute(
+            update(DocumentIndexGeneration)
+            .where(
+                DocumentIndexGeneration.document_id == document.id,
+                DocumentIndexGeneration.status == "active",
+            )
+            .values(
+                status="retired",
+                retired_at=now,
+            )
+        )
+
+        # -----------------------------------------------------
+        # 5. Activate the verified generation
+        # -----------------------------------------------------
+
+        generation.status = "active"
+        generation.activated_at = now
+
+        # Persist the versions used for this document's index.
+        document.processing_version = generation.processing_version
+        document.embedding_model_version = (
+            generation.embedding_model_version
+        )
+        document.chunking_version = generation.chunking_version
+        document.index_version = generation.index_version
+
+        # -----------------------------------------------------
+        # 6. Complete document and processing job
+        # -----------------------------------------------------
+
+        document.status = "indexed"
+        document.error_code = None
+        document.error_message = None
+
+        job.status = "completed"
+        job.completed_at = now
+        job.error_code = None
+        job.error_message = None
+
+        db.commit()
+
+        return job
+
+    except Exception:
+        db.rollback()
+        raise
+
+
+def fail_document_indexing(
+    db: Session,
+    *,
+    processing_job_id: UUID,
+) -> DocumentProcessingJob | None:
+    """
+    Atomically persist an indexing failure on the document and job.
+
+    The verified sanitized artifact and sanitization metadata are
+    deliberately preserved so an eligible retry can reuse them.
+    """
+
+    try:
+        job_statement = (
+            select(DocumentProcessingJob)
+            .where(
+                DocumentProcessingJob.id == processing_job_id,
+            )
+            .with_for_update()
+        )
+
+        job = db.scalar(job_statement)
+
+        if job is None:
+            db.rollback()
+            return None
+
+        if job.status != "processing":
+            raise ValueError(
+                "Processing job is not in processing state"
+            )
+
+        document_statement = (
+            select(Document)
+            .where(
+                Document.id == job.document_id,
+            )
+            .with_for_update()
+        )
+
+        document = db.scalar(document_statement)
+
+        if document is None:
+            db.rollback()
+            return None
+
+        if document.status != "processing":
+            raise ValueError(
+                "Document is not in processing state"
+            )
+
+        if (
+            document.sanitization_status != "sanitized"
+            or not document.sanitized_storage_key
+            or not document.sanitized_content_sha256
+            or not document.sanitization_policy_version
+            or not document.sanitization_completed_at
+            or not document.validation_version
+        ):
+            raise ValueError(
+                "Verified sanitized artifact is required for indexing failure"
+            )
+
+        now = datetime.now(timezone.utc)
+        error_code = "INDEXING_FAILED"
+
+        document.status = "failed"
+        document.error_code = error_code
+        document.error_message = SAFE_JOB_ERRORS[error_code]
+
+        job.status = "failed"
+        job.completed_at = now
+        job.error_code = error_code
+        job.error_message = SAFE_JOB_ERRORS[error_code]
+
         db.commit()
 
         return job

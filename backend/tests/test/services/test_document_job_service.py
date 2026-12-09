@@ -7,9 +7,12 @@ import pytest
 from app.models.document import Document
 from app.models.processing_job import DocumentProcessingJob
 from app.models.processing_outbox import DocumentProcessingOutbox
+from app.models.document_index_generation import DocumentIndexGeneration
 from app.services.document_job_service import (
     RETRYABLE_JOB_ERRORS,
     SAFE_JOB_ERRORS,
+    complete_document_indexing,
+    fail_document_indexing,
     create_document_processing_job,
     get_owned_processing_job,
     get_processing_job,
@@ -910,4 +913,317 @@ def test_update_processing_job_to_queued_rejects_document_status_mismatch(
 
     mock_db.add.assert_not_called()
     mock_db.commit.assert_not_called()
+    mock_db.rollback.assert_called_once()
+
+
+# ============================================================
+# Sanitized indexing lifecycle tests
+# ============================================================
+
+def prepare_sanitized_processing_records(
+    processing_job,
+    document,
+):
+    processing_job.status = "processing"
+    processing_job.attempts = 1
+
+    document.status = "processing"
+    document.sanitization_status = "sanitized"
+    document.sanitized_storage_key = "private/sanitized/report.txt"
+    document.sanitized_content_sha256 = "a" * 64
+    document.sanitization_policy_version = "policy-v1"
+    document.sanitization_completed_at = datetime.now(timezone.utc)
+    document.validation_version = "validation-v1"
+
+
+@pytest.fixture
+def verified_index_generation(
+    document,
+    job_id,
+):
+    return DocumentIndexGeneration(
+        id=uuid4(),
+        document_id=document.id,
+        processing_job_id=job_id,
+        attempt_number=1,
+        status="verified",
+        processing_version="processing-v1",
+        embedding_model_version="test-embedding-model-v1",
+        chunking_version="chunking-v1",
+        index_version="index-v1",
+        sanitization_policy_version="policy-v1",
+        validation_version="validation-v1",
+        chunk_count=2,
+        token_count=100,
+        verified_at=datetime.now(timezone.utc),
+    )
+
+
+def test_complete_document_indexing_updates_job_and_document_atomically(
+    mock_db,
+    processing_job,
+    document,
+    job_id,
+    verified_index_generation,
+):
+    prepare_sanitized_processing_records(
+        processing_job,
+        document,
+    )
+
+    mock_db.scalar.side_effect = [
+        processing_job,
+        document,
+        verified_index_generation,
+    ]
+
+    result = complete_document_indexing(
+        mock_db,
+        processing_job_id=job_id,
+        generation_id=verified_index_generation.id,
+    )
+
+    assert result is processing_job
+
+    assert processing_job.status == "completed"
+    assert processing_job.completed_at is not None
+    assert processing_job.error_code is None
+    assert processing_job.error_message is None
+
+    assert document.status == "indexed"
+    assert document.error_code is None
+    assert document.error_message is None
+
+    assert document.sanitization_status == "sanitized"
+    assert document.sanitized_storage_key == (
+        "private/sanitized/report.txt"
+    )
+    assert document.sanitized_content_sha256 == "a" * 64
+
+    assert verified_index_generation.status == "active"
+    assert verified_index_generation.activated_at is not None
+
+    assert document.processing_version == (
+        verified_index_generation.processing_version
+    )
+    assert document.embedding_model_version == (
+        verified_index_generation.embedding_model_version
+    )
+    assert document.chunking_version == (
+        verified_index_generation.chunking_version
+    )
+    assert document.index_version == (
+        verified_index_generation.index_version
+    )
+
+    mock_db.execute.assert_called_once()
+    mock_db.commit.assert_called_once()
+    mock_db.rollback.assert_not_called()
+
+
+
+def test_complete_document_indexing_rejects_non_processing_job(
+    mock_db,
+    processing_job,
+    document,
+    job_id,
+):
+    prepare_sanitized_processing_records(
+        processing_job,
+        document,
+    )
+
+    processing_job.status = "completed"
+    document.status = "processing"
+
+    mock_db.scalar.return_value = processing_job
+
+    with pytest.raises(
+        ValueError,
+        match="Processing job is not in processing state",
+    ):
+        complete_document_indexing(
+            mock_db,
+            processing_job_id=job_id,
+            generation_id=uuid4(),
+        )
+
+    mock_db.rollback.assert_called_once()
+    mock_db.commit.assert_not_called()
+
+
+def test_complete_document_indexing_rejects_non_processing_document(
+    mock_db,
+    processing_job,
+    document,
+    job_id,
+):
+    prepare_sanitized_processing_records(
+        processing_job,
+        document,
+    )
+
+    processing_job.status = "processing"
+    document.status = "indexed"
+
+    mock_db.scalar.side_effect = [
+        processing_job,
+        document,
+    ]
+
+    with pytest.raises(
+        ValueError,
+        match="Document is not in processing state",
+    ):
+        complete_document_indexing(
+            mock_db,
+            processing_job_id=job_id,
+            generation_id=uuid4(),
+        )
+
+    mock_db.rollback.assert_called_once()
+    mock_db.commit.assert_not_called()
+
+
+def test_fail_document_indexing_preserves_sanitized_artifact(
+    mock_db,
+    processing_job,
+    document,
+    job_id,
+):
+    prepare_sanitized_processing_records(
+        processing_job,
+        document,
+    )
+
+    mock_db.scalar.side_effect = [
+        processing_job,
+        document,
+    ]
+
+    result = fail_document_indexing(
+        mock_db,
+        processing_job_id=job_id,
+    )
+
+    assert result is processing_job
+
+    assert processing_job.status == "failed"
+    assert processing_job.error_code == "INDEXING_FAILED"
+    assert processing_job.error_message == SAFE_JOB_ERRORS[
+        "INDEXING_FAILED"
+    ]
+    assert processing_job.completed_at is not None
+
+    assert document.status == "failed"
+    assert document.error_code == "INDEXING_FAILED"
+    assert document.error_message == SAFE_JOB_ERRORS[
+        "INDEXING_FAILED"
+    ]
+
+    # Sanitization must remain successful.
+    assert document.sanitization_status == "sanitized"
+    assert document.sanitized_storage_key == (
+        "private/sanitized/report.txt"
+    )
+    assert document.sanitized_content_sha256 == "a" * 64
+    assert document.sanitization_policy_version == "policy-v1"
+    assert document.validation_version == "validation-v1"
+
+    mock_db.commit.assert_called_once()
+    mock_db.rollback.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        complete_document_indexing,
+        fail_document_indexing,
+    ],
+)
+def test_indexing_lifecycle_rejects_missing_sanitized_artifact(
+    mock_db,
+    processing_job,
+    document,
+    job_id,
+    operation,
+):
+    processing_job.status = "processing"
+    document.status = "processing"
+    document.sanitization_status = "pending"
+
+    mock_db.scalar.side_effect = [
+        processing_job,
+        document,
+    ]
+
+    with pytest.raises(
+        ValueError,
+        match="Verified sanitized artifact is required",
+    ):
+        if operation is complete_document_indexing:
+            operation(
+                mock_db,
+                processing_job_id=job_id,
+                generation_id=uuid4(),
+        )
+        else:
+            operation(
+                mock_db,
+                processing_job_id=job_id,
+            )
+
+    mock_db.commit.assert_not_called()
+    mock_db.rollback.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        complete_document_indexing,
+        fail_document_indexing,
+    ],
+)
+def test_indexing_lifecycle_rolls_back_on_commit_failure(
+    mock_db,
+    processing_job,
+    document,
+    job_id,
+    operation,
+    verified_index_generation,
+):
+    prepare_sanitized_processing_records(
+        processing_job,
+        document,
+    )
+
+    if operation is complete_document_indexing:
+        mock_db.scalar.side_effect = [
+            processing_job,
+            document,
+            verified_index_generation,
+        ]
+    else:
+        mock_db.scalar.side_effect = [
+            processing_job,
+            document,
+        ]
+
+    mock_db.commit.side_effect = RuntimeError(
+        "Database failure"
+    )
+
+    with pytest.raises(RuntimeError, match="Database failure"):
+        if operation is complete_document_indexing:
+            operation(
+                mock_db,
+                processing_job_id=job_id,
+                generation_id=verified_index_generation.id,
+            )
+        else:
+            operation(
+                mock_db,
+                processing_job_id=job_id,
+            )
+
     mock_db.rollback.assert_called_once()

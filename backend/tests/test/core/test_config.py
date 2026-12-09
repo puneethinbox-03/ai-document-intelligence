@@ -1,4 +1,4 @@
-
+from pathlib import Path
 import pytest
 from pydantic import SecretStr, ValidationError
 
@@ -393,3 +393,120 @@ def test_development_allows_local_document_storage():
     )
 
     assert settings.storage_backend == "local"
+
+# ------------------------------------------------------------
+# OCR security configuration tests
+# ------------------------------------------------------------
+
+def test_ocr_default_settings():
+    settings = Settings(_env_file=None)
+
+    assert settings.ocr_tesseract_cmd == "tesseract"
+    assert settings.ocr_poppler_path is None
+    assert settings.ocr_timeout_seconds == 30
+    assert settings.ocr_pdf_dpi == 200
+    assert settings.ocr_max_pdf_pages == 50
+    assert settings.ocr_max_image_dimension == 12000
+    assert settings.ocr_max_image_pixels == 40_000_000
+
+
+def test_ocr_settings_load_from_environment(monkeypatch):
+    monkeypatch.setenv(
+        "OCR_TESSERACT_CMD",
+        "custom-tesseract",
+    )
+    monkeypatch.setenv(
+        "OCR_TIMEOUT_SECONDS",
+        "45",
+    )
+    monkeypatch.setenv(
+        "OCR_PDF_DPI",
+        "250",
+    )
+    monkeypatch.setenv(
+        "OCR_MAX_PDF_PAGES",
+        "25",
+    )
+    monkeypatch.setenv(
+        "OCR_MAX_IMAGE_DIMENSION",
+        "10000",
+    )
+    monkeypatch.setenv(
+        "OCR_MAX_IMAGE_PIXELS",
+        "30000000",
+    )
+
+    settings = Settings(_env_file=None)
+
+    assert settings.ocr_tesseract_cmd == "custom-tesseract"
+    assert settings.ocr_timeout_seconds == 45
+    assert settings.ocr_pdf_dpi == 250
+    assert settings.ocr_max_pdf_pages == 25
+    assert settings.ocr_max_image_dimension == 10000
+    assert settings.ocr_max_image_pixels == 30_000_000
+
+
+def test_ocr_poppler_path_is_resolved():
+    settings = Settings(
+        _env_file=None,
+        ocr_poppler_path=Path("custom_poppler"),
+    )
+
+    assert settings.ocr_poppler_path.is_absolute()
+    assert settings.ocr_poppler_path.name == "custom_poppler"
+
+
+def test_ocr_rejects_invalid_timeout():
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            ocr_timeout_seconds=0,
+        )
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            ocr_timeout_seconds=301,
+        )
+
+
+def test_ocr_rejects_invalid_dpi():
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            ocr_pdf_dpi=50,
+        )
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            ocr_pdf_dpi=301,
+        )
+
+
+def test_ocr_rejects_invalid_page_limit():
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            ocr_max_pdf_pages=0,
+        )
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            ocr_max_pdf_pages=501,
+        )
+
+
+def test_ocr_rejects_invalid_image_limits():
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            ocr_max_image_dimension=12001,
+        )
+
+    with pytest.raises(ValidationError):
+        Settings(
+            _env_file=None,
+            ocr_max_image_pixels=40_000_001,
+        )

@@ -22,14 +22,20 @@ from app.schemas.document import (
     DocumentResponse,
     DocumentTextResponse,
     DocumentProcessingJobResponse,
+    DocumentIndexCompatibilityResponse,
+)
+from app.services.index_compatibility_service import (
+    check_document_index_compatibility,
 )
 from app.services.document_ownership_service import (
     get_owned_document,
     list_owned_documents,
 )
+from app.services.indexing_service import (
+    _read_verified_sanitized_document,
+)
 from app.services.document_deletion_service import delete_owned_document
 from app.services.document_storage_service import document_storage
-from app.services.extraction_service import extract_document_text
 from app.services.document_job_service import (
     create_owned_document_with_processing_job,
     get_owned_processing_job,
@@ -67,6 +73,11 @@ def _document_response(document) -> DocumentResponse:
         file_type=Path(document.original_filename).suffix.lower().lstrip("."),
         file_size=document.file_size_bytes,
         status=document.status,
+        index_compatibility_status=getattr(
+            document,
+            "index_compatibility_status",
+            "current",
+        ),
     )
 
 
@@ -123,10 +134,10 @@ async def upload_document(
     try:
         stored_document = await document_storage.save_original(file)
 
-    except ValueError as exc:
+    except ValueError:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(exc),
+            detail="Uploaded file is invalid or unsupported.",
         ) from None
 
     except Exception:
@@ -319,6 +330,44 @@ def get_document_processing_job(
 
     return _processing_job_response(job)
 
+# ---------------------------------------------------------------------------
+# Refresh document index compatibility
+# ---------------------------------------------------------------------------
+
+@router.get(
+    "/{document_id}/index-compatibility",
+    response_model=DocumentIndexCompatibilityResponse,
+)
+def get_document_index_compatibility(
+    document_id: UUID,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """Check index compatibility for an owned document."""
+
+    document = get_owned_document(
+        db,
+        document_id=document_id,
+        owner_id=current_user.id,
+    )
+
+    if document is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Document not found",
+        )
+
+    result = check_document_index_compatibility(
+        db,
+        document_id,
+    )
+
+    return DocumentIndexCompatibilityResponse(
+        document_id=result.document_id,
+        index_compatibility_status=result.status,
+        active_generation_id=result.active_generation_id,
+    )
+
 
 # ---------------------------------------------------------------------------
 # Get document metadata
@@ -411,6 +460,7 @@ def download_document(
 # Extract document text
 # ---------------------------------------------------------------------------
 
+
 @router.get(
     "/{document_id}/text",
     response_model=DocumentTextResponse,
@@ -420,7 +470,7 @@ def extract_document(
     current_user: User = Depends(get_current_user),
     db: Session = Depends(get_db),
 ):
-    """Extract text after verifying document ownership."""
+    """Return verified sanitized text from an owned, indexed document."""
 
     document = get_owned_document(
         db,
@@ -434,18 +484,24 @@ def extract_document(
             detail="Document not found",
         )
 
-    file_path = document_storage.get_original_path(
-        document.storage_key
-    )
-
-    if not file_path.is_file():
+    # Do not expose document text before secure processing
+    # and indexing have successfully completed.
+    if (
+        document.status != "indexed"
+        or document.sanitization_status != "sanitized"
+    ):
         raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail="Document file not found",
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Sanitized document text is not available.",
         )
 
     try:
-        extracted_text = extract_document_text(file_path)
+        _, sanitized_text = _read_verified_sanitized_document(
+            db,
+            document.id,
+            required_status="indexed",
+            document=document,
+        )
 
         return DocumentTextResponse(
             document_id=str(document.id),
@@ -453,21 +509,27 @@ def extract_document(
             file_type=Path(
                 document.original_filename
             ).suffix.lower().lstrip("."),
-            text=extracted_text,
+            text=sanitized_text,
         )
 
     except ValueError:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail="Document text could not be extracted.",
-        ) from None
-
-    except Exception:
-        logger.error("Document text extraction failed")
+        logger.error(
+            "Verified sanitized document text could not be retrieved"
+        )
 
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="Document text extraction failed.",
+            detail="Document text could not be retrieved securely.",
+        ) from None
+
+    except Exception:
+        logger.error(
+            "Sanitized document text retrieval failed"
+        )
+
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Document text retrieval failed.",
         ) from None
 
 

@@ -1,4 +1,5 @@
-﻿from pathlib import Path
+﻿
+from pathlib import Path
 from typing import Literal
 from urllib.parse import urlsplit
 
@@ -169,6 +170,40 @@ class Settings(BaseSettings):
         gt=0,
     )
 
+    # OCR security and resource limits
+    ocr_tesseract_cmd: str = "tesseract"
+    ocr_poppler_path: Path | None = None
+
+    ocr_timeout_seconds: int = Field(
+        default=30,
+        ge=1,
+        le=300,
+    )
+
+    ocr_pdf_dpi: int = Field(
+        default=200,
+        ge=72,
+        le=300,
+    )
+
+    ocr_max_pdf_pages: int = Field(
+        default=50,
+        ge=1,
+        le=500,
+    )
+
+    ocr_max_image_dimension: int = Field(
+        default=12000,
+        ge=1,
+        le=12000,
+    )
+
+    ocr_max_image_pixels: int = Field(
+        default=40_000_000,
+        ge=1,
+        le=40_000_000,
+    )
+
     # Vector database
     chroma_path: Path = Path("data/chroma")
 
@@ -195,6 +230,20 @@ class Settings(BaseSettings):
         cls,
         value: Path,
     ) -> Path:
+        if value.is_absolute():
+            return value.resolve()
+
+        return (BACKEND_DIR / value).resolve()
+
+    @field_validator("ocr_poppler_path")
+    @classmethod
+    def resolve_ocr_poppler_path(
+        cls,
+        value: Path | None,
+    ) -> Path | None:
+        if value is None:
+            return None
+
         if value.is_absolute():
             return value.resolve()
 

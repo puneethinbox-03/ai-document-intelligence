@@ -1,3 +1,4 @@
+
 from pathlib import Path
 
 from pypdf import PdfReader
@@ -8,52 +9,50 @@ from app.parsers.ocr.ocr_service import (
 )
 
 
-MIN_TEXT_LENGTH_FOR_NATIVE_EXTRACTION = 50
-
-
 class PDFParser(BaseParser):
     """
     Parser for PDF documents.
 
-    Uses native PDF text extraction first.
-    Falls back to OCR when native extraction
-    returns no meaningful text.
+    Extracts native text page by page and uses OCR
+    only for pages without extractable native text.
+
+    Native and OCR text are combined in their original
+    page order. OCR failures propagate to the caller.
     """
 
     def parse(
         self,
         file_path: Path,
     ) -> str:
-        reader = PdfReader(
-            str(file_path)
-        )
+        reader = PdfReader(str(file_path))
 
         pages: list[str] = []
 
-        for page in reader.pages:
-            text = page.extract_text()
-
-            if text and text.strip():
-                pages.append(
-                    text.strip()
-                )
-
-        extracted_text = "\n\n".join(
-            text
-            for text in pages
-            if text
-        ).strip()
-
-        # Use OCR when native extraction produces
-        # no meaningful amount of text.
-        if len(extracted_text) < (
-            MIN_TEXT_LENGTH_FOR_NATIVE_EXTRACTION
+        for page_number, page in enumerate(
+            reader.pages,
+            start=1,
         ):
+            native_text = page.extract_text()
+
+            if native_text and native_text.strip():
+                pages.append(native_text.strip())
+                continue
+
+            # OCR this page only, preserving its position
+            # relative to pages with native text.
             ocr_text = extract_text_from_scanned_pdf(
-                file_path
-            ).strip()
+                file_path,
+                page_numbers=[page_number],
+            )
 
-            if ocr_text:
-                return ocr_text
+            pages.append(
+                ocr_text.strip()
+                if ocr_text and ocr_text.strip()
+                else ""
+            )
 
-        return extracted_text
+        return "\n\n".join(
+            page_text
+            for page_text in pages
+            if page_text
+        ).strip()

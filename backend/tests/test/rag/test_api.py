@@ -11,6 +11,8 @@ from app.main import app
 
 client = TestClient(app)
 
+TEST_DOCUMENT_ID = "92506777-63d1-4d94-9195-f7619b180965"
+
 
 @pytest.fixture(autouse=True)
 def use_mock_llm(monkeypatch):
@@ -25,6 +27,39 @@ def use_mock_llm(monkeypatch):
         settings,
         "rag_llm_provider",
         "mock",
+    )
+
+    # These legacy tests use pre-generation ChromaDB test data.
+    # Simulate an active generation so they continue testing
+    # the existing RAG pipeline behavior.
+    def mock_active_generation_scope(db, document_id=None):
+        generation_id = "test-active-generation"
+
+        generation_filter = {
+            "index_generation_id": {
+                "$in": [generation_id],
+            },
+        }
+
+        if document_id:
+            where = {
+                "$and": [
+                    {"document_id": document_id},
+                    generation_filter,
+                ],
+            }
+        else:
+            where = generation_filter
+
+        return SimpleNamespace(
+            generation_ids=(generation_id,),
+            where=where,
+            has_active_generations=True,
+        )
+
+    monkeypatch.setattr(
+        "app.api.rag.get_active_generation_scope",
+        mock_active_generation_scope,
     )
 
 
@@ -96,9 +131,7 @@ def test_rag_query_with_document_id():
         json={
             "query": "What is this document about?",
             "n_results": 5,
-            "document_id": (
-                "92506777-63d1-4d94-9195-f7619b180965"
-            ),
+            "document_id": TEST_DOCUMENT_ID,
         },
     )
 
@@ -118,22 +151,21 @@ def test_rag_query_with_document_id():
         list,
     )
 
+    # Legacy ChromaDB records without an active generation
+    # must not be included in generation-scoped retrieval.
     assert data["metadata"][
         "retrieved_results"
-    ] == 2
+    ] == 0
 
     assert data["metadata"][
         "reranked_results"
-    ] == 2
+    ] == 0
 
     assert data["metadata"][
         "compressed_results"
-    ] == 2
+    ] == 0
 
-    for source in data["sources"]:
-        assert source["document_id"] == (
-            "92506777-63d1-4d94-9195-f7619b180965"
-        )
+    assert data["sources"] == []
 
 
 # ============================================================
@@ -182,7 +214,7 @@ def _create_mock_streaming_result(token_stream):
 
     mock_chunk = SimpleNamespace(
         metadata={
-            "document_id": "test-document-123",
+            "document_id": TEST_DOCUMENT_ID,
             "filename": "python-guide.pdf",
             "chunk_index": 2,
         },
@@ -269,7 +301,7 @@ def test_rag_stream_endpoint_event_order(monkeypatch):
     # Verify source information.
     assert events[0]["data"]["sources"][0][
         "document_id"
-    ] == "test-document-123"
+    ] == TEST_DOCUMENT_ID
 
     assert events[0]["data"]["sources"][0][
         "filename"
@@ -329,14 +361,21 @@ def test_rag_stream_endpoint_with_document_id(monkeypatch):
         json={
             "query": "What is this document about?",
             "n_results": 5,
-            "document_id": "test-document-123",
+            "document_id": TEST_DOCUMENT_ID,
         },
     )
 
     assert response.status_code == 200
 
     assert captured_arguments["where"] == {
-        "document_id": "test-document-123",
+        "$and": [
+            {"document_id": TEST_DOCUMENT_ID},
+            {
+                "index_generation_id": {
+                    "$in": ["test-active-generation"],
+                },
+            },
+        ],
     }
 
     events = _parse_sse_events(
@@ -347,7 +386,7 @@ def test_rag_stream_endpoint_with_document_id(monkeypatch):
 
     assert events[0]["data"]["sources"][0][
         "document_id"
-    ] == "test-document-123"
+    ] == TEST_DOCUMENT_ID
 
 
 def test_rag_stream_endpoint_generation_error(monkeypatch):

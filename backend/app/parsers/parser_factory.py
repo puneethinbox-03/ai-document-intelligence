@@ -18,7 +18,7 @@ class ParserFactory:
     
     _parsers = {
     ".txt": TXTParser,
-    ".md": TXTParser,
+    ".md": MDParser,
     ".pdf": PDFParser,
     ".docx": DOCXParser,
     ".csv": CSVParser,

@@ -14,6 +14,7 @@ from app.models.processing_job import DocumentProcessingJob
 from app.models.audit_event import AuditEvent
 from app.models.usage_event import UsageEvent
 from app.models.processing_outbox import DocumentProcessingOutbox
+from app.models.document_index_generation import DocumentIndexGeneration
 
 __all__ = [
     "Base",

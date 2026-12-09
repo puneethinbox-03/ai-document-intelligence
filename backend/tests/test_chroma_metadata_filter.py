@@ -2,6 +2,8 @@ from app.services.embeddings.embedding_service import embed_texts
 from app.services.vectorstore.chroma_service import (
     add_chunks,
     search_chunks,
+    get_chunks,
+    get_collection,
 )
 
 
@@ -57,3 +59,58 @@ def test_metadata_filter():
     print(documents)
 
     assert len(documents) == 2
+
+
+def test_get_chunks_applies_metadata_filter():
+    chunk_ids = [
+        "get-filter-document-a",
+        "get-filter-document-b",
+    ]
+
+    texts = [
+        "Private document A content.",
+        "Private document B content.",
+    ]
+
+    embeddings = [
+        [0.1] * 1024,
+        [0.2] * 1024,
+    ]
+
+    metadatas = [
+        {
+            "document_id": "get-filter-a",
+            "chunk_index": 0,
+        },
+        {
+            "document_id": "get-filter-b",
+            "chunk_index": 0,
+        },
+    ]
+
+    collection = get_collection()
+    collection.delete(ids=chunk_ids)
+
+    try:
+        add_chunks(
+            chunk_ids=chunk_ids,
+            texts=texts,
+            embeddings=embeddings,
+            metadatas=metadatas,
+        )
+
+        result = get_chunks(
+            where={"document_id": "get-filter-a"}
+        )
+
+        assert result["ids"] == ["get-filter-document-a"]
+        assert result["documents"] == [
+            "Private document A content."
+        ]
+        assert all(
+            metadata["document_id"] == "get-filter-a"
+            for metadata in result["metadatas"]
+        )
+
+    finally:
+        collection.delete(ids=chunk_ids)

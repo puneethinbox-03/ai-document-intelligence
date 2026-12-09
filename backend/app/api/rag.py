@@ -3,15 +3,23 @@ import json
 from collections.abc import Iterator
 from typing import Any
 
-from fastapi import APIRouter
 from fastapi.encoders import jsonable_encoder
 from fastapi.responses import StreamingResponse
+from fastapi import APIRouter, Depends, HTTPException
 
 from app.core.config import settings
 from app.schemas.rag import (
     RAGQueryRequest,
     RAGQueryResponse,
     RAGSource,
+)
+
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.services.rag.relevance.models import RelevanceResult
+from app.services.rag.retrieval.generation_scope import (
+    get_active_generation_scope,
 )
 
 from app.services.rag.generation.ollama_provider import (
@@ -108,22 +116,51 @@ def _format_sse_event(event: str, data: dict[str, Any]) -> str:
 
 
 @router.post("/query", response_model=RAGQueryResponse)
-def query_documents(request: RAGQueryRequest) -> RAGQueryResponse:
+def query_documents(
+    request: RAGQueryRequest,
+    db: Session = Depends(get_db),
+) -> RAGQueryResponse:
     """
     Execute a normal, non-streaming RAG query.
+
+    Retrieval is restricted to active index generations.
     """
 
-    where = None
-
-    if request.document_id:
-        where = {"document_id": request.document_id}
+    try:
+        scope = get_active_generation_scope(
+            db,
+            document_id=request.document_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid document ID.",
+        ) from exc
+    # Fail closed when no active indexed generation exists.
+    # Do not invoke retrieval or the LLM.
+    if not scope.has_active_generations:
+        return RAGQueryResponse(
+            query=request.query,
+            answer="No indexed document content is currently available for retrieval.",
+            model="not_run",
+            sources=[],
+            relevance=RelevanceResult(
+                level="low",
+                score=0.0,
+                evidence_count=0,
+                top_rerank_score=None,
+            ),
+            metadata={
+                "retrieval_status": "no_active_generations",
+            },
+        )
 
     llm_callable, model = _get_llm_provider()
 
     result = run_rag_pipeline(
         query=request.query,
         n_results=request.n_results,
-        where=where,
+        where=scope.where,
         llm_callable=llm_callable,
         model=model,
     )
@@ -139,6 +176,152 @@ def query_documents(request: RAGQueryRequest) -> RAGQueryResponse:
         metadata=result.metadata,
     )
 
+
+@router.post("/query/stream")
+def stream_query_documents(
+    request: RAGQueryRequest,
+    db: Session = Depends(get_db),
+) -> StreamingResponse:
+    """
+    Execute a RAG query and stream the generated answer using SSE.
+
+    Event sequence:
+    1. sources
+    2. relevance
+    3. token (repeated)
+    4. complete
+
+    If generation fails, an error event is sent instead of complete.
+    """
+    try:
+        scope = get_active_generation_scope(
+            db,
+            document_id=request.document_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=422,
+            detail="Invalid document ID.",
+        ) from exc
+
+    # Resolve the empty-scope response before starting the stream.
+    # No retrieval or LLM call is made in this case.
+    if not scope.has_active_generations:
+
+        def empty_event_stream() -> Iterator[str]:
+            yield _format_sse_event(
+                "sources",
+                {"sources": []},
+            )
+
+            yield _format_sse_event(
+                "relevance",
+                {
+                    "relevance": RelevanceResult(
+                        level="low",
+                        score=0.0,
+                        evidence_count=0,
+                        top_rerank_score=None,
+                    ),
+                },
+            )
+
+            yield _format_sse_event(
+                "complete",
+                {
+                    "query": request.query,
+                    "model": "not_run",
+                    "metadata": {
+                        "retrieval_status": "no_active_generations",
+                    },
+                },
+            )
+
+        return StreamingResponse(
+            empty_event_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    llm_stream_callable, model = _get_llm_stream_provider()
+
+    # Retrieval, reranking, relevance assessment and compression
+    # happen before the response starts streaming.
+    result = stream_rag_pipeline(
+        query=request.query,
+        n_results=request.n_results,
+        where=scope.where,
+        llm_stream_callable=llm_stream_callable,
+        model=model,
+    )
+
+    sources = _build_sources(result.compressed_chunks)
+
+    def event_stream() -> Iterator[str]:
+        token_stream = result.token_stream
+
+        try:
+            yield _format_sse_event(
+                "sources",
+                {
+                    "sources": sources,
+                },
+            )
+
+            yield _format_sse_event(
+                "relevance",
+                {
+                    "relevance": result.relevance,
+                },
+            )
+
+            for token in token_stream:
+                yield _format_sse_event(
+                    "token",
+                    {
+                        "token": token,
+                    },
+                )
+
+            yield _format_sse_event(
+                "complete",
+                {
+                    "query": result.query,
+                    "model": result.model,
+                    "metadata": result.metadata,
+                },
+            )
+
+        except Exception as exc:
+            yield _format_sse_event(
+                "error",
+                {
+                    "message": str(exc),
+                },
+            )
+
+        finally:
+            close_stream = getattr(token_stream, "close", None)
+
+            if callable(close_stream):
+                try:
+                    close_stream()
+                except Exception:
+                    pass
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 @router.post("/query/stream")
 def stream_query_documents(request: RAGQueryRequest) -> StreamingResponse:

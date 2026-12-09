@@ -15,7 +15,7 @@ import app.models.processing_job
 import app.models.audit_event
 import app.models.usage_event
 import app.models.processing_outbox
-
+import app.models.document_index_generation
 
 config = context.config
 

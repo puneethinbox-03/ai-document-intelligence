@@ -1,3 +1,4 @@
+
 from typing import List, Optional
 
 from rank_bm25 import BM25Okapi
@@ -20,6 +21,9 @@ def retrieve_bm25(
 ) -> List[RetrievedChunk]:
     """
     Retrieve document chunks using BM25 keyword search.
+
+    Metadata filtering is performed directly by ChromaDB
+    before the BM25 index is constructed.
     """
 
     if not query or not query.strip():
@@ -28,7 +32,8 @@ def retrieve_bm25(
     if n_results <= 0:
         return []
 
-    chunks = get_chunks()
+    # Retrieve only chunks matching the metadata filter.
+    chunks = get_chunks(where=where)
 
     ids = chunks.get("ids", [])
     documents = chunks.get("documents", [])
@@ -37,48 +42,22 @@ def retrieve_bm25(
     if not ids or not documents:
         return []
 
-    # Apply metadata filtering before BM25 indexing.
-    if where:
-        filtered_ids = []
-        filtered_documents = []
-        filtered_metadatas = []
-
-        for chunk_id, document, metadata in zip(
-            ids,
-            documents,
-            metadatas,
-        ):
-            if all(
-                metadata.get(key) == value
-                for key, value in where.items()
-            ):
-                filtered_ids.append(chunk_id)
-                filtered_documents.append(document)
-                filtered_metadatas.append(metadata)
-
-        ids = filtered_ids
-        documents = filtered_documents
-        metadatas = filtered_metadatas
-
     if not documents:
         return []
 
-    # Tokenize all documents.
+    # Tokenize retrieved documents.
     tokenized_documents = [
         _tokenize(document)
         for document in documents
     ]
 
-    # Build BM25 index.
+    # Build BM25 index using only filtered documents.
     bm25 = BM25Okapi(tokenized_documents)
 
-    # Tokenize user query.
     query_tokens = _tokenize(query)
 
-    # Calculate BM25 relevance scores.
     scores = bm25.get_scores(query_tokens)
 
-    # Rank documents from highest score to lowest.
     ranked_indexes = sorted(
         range(len(scores)),
         key=lambda index: scores[index],
@@ -92,7 +71,7 @@ def retrieve_bm25(
             RetrievedChunk(
                 chunk_id=ids[index],
                 text=documents[index],
-                metadata=metadatas[index],
+                metadata=metadatas[index] or {},
                 score=float(scores[index]),
             )
         )

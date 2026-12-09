@@ -1,11 +1,13 @@
 ﻿
 from datetime import datetime, timezone
+from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 from uuid import uuid4
 
 import pytest
 from fastapi.testclient import TestClient
+from pypdf import PdfWriter
 
 from app.api import documents as documents_api
 from app.core.config import settings
@@ -97,6 +99,18 @@ def make_database_document(user_id):
         file_size_bytes=1024,
         status="uploaded",
     )
+
+
+def make_valid_pdf_bytes() -> bytes:
+    """Generate a genuine, structurally valid PDF for API tests."""
+
+    writer = PdfWriter()
+    writer.add_blank_page(width=72, height=72)
+
+    output = BytesIO()
+    writer.write(output)
+
+    return output.getvalue()
 
 
 # ---------------------------------------------------------------------------
@@ -293,13 +307,38 @@ def test_upload_rejects_storage_validation_error(
 ):
     authenticate(client)
 
+    database_called = False
+    dispatch_called = False
+
     async def reject_upload(upload):
-        raise ValueError("Unsupported document file type.")
+        raise ValueError(
+            "Sensitive internal storage path: C:\\private\\secret"
+        )
+
+    def reject_database_creation(db, **kwargs):
+        nonlocal database_called
+        database_called = True
+        raise AssertionError("Database creation must not run.")
+
+    def reject_dispatch(**kwargs):
+        nonlocal dispatch_called
+        dispatch_called = True
+        raise AssertionError("Queue dispatch must not run.")
 
     monkeypatch.setattr(
         documents_api.document_storage,
         "save_original",
         reject_upload,
+    )
+    monkeypatch.setattr(
+        documents_api,
+        "create_owned_document_with_processing_job",
+        reject_database_creation,
+    )
+    monkeypatch.setattr(
+        documents_api,
+        "dispatch_pending_document_jobs",
+        reject_dispatch,
     )
 
     response = client.post(
@@ -307,9 +346,9 @@ def test_upload_rejects_storage_validation_error(
         headers=get_csrf_headers(client),
         files={
             "file": (
-                "report.exe",
+                "report.pdf",
                 b"invalid content",
-                "application/octet-stream",
+                "application/pdf",
             )
         },
     )
@@ -317,8 +356,13 @@ def test_upload_rejects_storage_validation_error(
     assert response.status_code == 400
     assert response.json()["error"]["code"] == "BAD_REQUEST"
     assert response.json()["error"]["message"] == (
-        "Unsupported document file type."
+        "Uploaded file is invalid or unsupported."
     )
+
+    assert "Sensitive internal storage path" not in response.text
+    assert "private" not in response.text
+    assert database_called is False
+    assert dispatch_called is False
 
 
 def test_upload_cleans_up_original_when_database_creation_fails(
@@ -564,6 +608,87 @@ def test_get_document_returns_owned_document(
     assert requested_values["owner_id"] == user.id
     assert requested_values["document_id"] == database_document.id
 
+def test_get_document_index_compatibility_returns_owned_document_status(
+    client,
+    monkeypatch,
+):
+    user = authenticate(client)
+    database_document = make_database_document(user.id)
+    requested_values = {}
+
+    def mock_get_owned_document(db, **kwargs):
+        requested_values.update(kwargs)
+        return database_document
+
+    monkeypatch.setattr(
+        documents_api,
+        "get_owned_document",
+        mock_get_owned_document,
+    )
+
+    monkeypatch.setattr(
+        documents_api,
+        "check_document_index_compatibility",
+        lambda db, document_id: SimpleNamespace(
+            document_id=str(document_id),
+            status="requires_reprocessing",
+            active_generation_id="generation-123",
+        ),
+    )
+
+    response = client.get(
+        f"/api/documents/{database_document.id}/index-compatibility"
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "document_id": str(database_document.id),
+        "index_compatibility_status": "requires_reprocessing",
+        "active_generation_id": "generation-123",
+    }
+    assert requested_values["owner_id"] == user.id
+    assert requested_values["document_id"] == database_document.id
+
+
+def test_get_document_index_compatibility_returns_404_for_unowned_document(
+    client,
+    monkeypatch,
+):
+    authenticate(client)
+    service_called = False
+
+    monkeypatch.setattr(
+        documents_api,
+        "get_owned_document",
+        lambda db, **kwargs: None,
+    )
+
+    def mock_check_compatibility(db, document_id):
+        nonlocal service_called
+        service_called = True
+
+    monkeypatch.setattr(
+        documents_api,
+        "check_document_index_compatibility",
+        mock_check_compatibility,
+    )
+
+    response = client.get(
+        f"/api/documents/{uuid4()}/index-compatibility"
+    )
+
+    assert response.status_code == 404
+    assert response.json()["error"]["message"] == "Document not found"
+    assert service_called is False
+
+
+def test_get_document_index_compatibility_requires_authentication(client):
+    response = client.get(
+        f"/api/documents/{uuid4()}/index-compatibility"
+    )
+
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "UNAUTHORIZED"
 
 # ---------------------------------------------------------------------------
 # Document text extraction tests
@@ -578,31 +703,35 @@ def test_extract_document_text_requires_authentication(client):
     assert response.json()["error"]["code"] == "UNAUTHORIZED"
 
 
+
 def test_extract_document_text_rejects_non_owned_document(
     client,
     monkeypatch,
 ):
     authenticate(client)
 
-    extraction_called = False
+    helper_called = False
 
     def mock_get_owned_document(db, **kwargs):
         return None
 
-    def mock_extract_document_text(path):
-        nonlocal extraction_called
-        extraction_called = True
-        return "private document text"
+    def mock_read_verified_document(*args, **kwargs):
+        nonlocal helper_called
+        helper_called = True
+        raise AssertionError(
+            "Sanitized document retrieval must not run for an unowned document."
+        )
 
     monkeypatch.setattr(
         documents_api,
         "get_owned_document",
         mock_get_owned_document,
     )
+
     monkeypatch.setattr(
         documents_api,
-        "extract_document_text",
-        mock_extract_document_text,
+        "_read_verified_sanitized_document",
+        mock_read_verified_document,
     )
 
     response = client.get(
@@ -611,34 +740,62 @@ def test_extract_document_text_rejects_non_owned_document(
 
     assert response.status_code == 404
     assert response.json()["error"]["code"] == "NOT_FOUND"
-    assert extraction_called is False
+    assert helper_called is False
 
 
-def test_extract_document_text_returns_owned_document_text(
+
+def test_extract_document_text_returns_verified_sanitized_text(
     client,
     monkeypatch,
-    tmp_path,
 ):
     user = authenticate(client)
     database_document = make_database_document(user.id)
 
-    document_path = tmp_path / "report.pdf"
-    document_path.write_bytes(b"test PDF placeholder")
+    database_document.status = "indexed"
+    database_document.sanitization_status = "sanitized"
+    database_document.sanitized_storage_key = "sanitized-report.txt"
+    database_document.sanitized_content_sha256 = "a" * 64
+    database_document.sanitization_policy_version = "policy-v1"
+    database_document.sanitization_completed_at = datetime.now(
+        timezone.utc
+    )
+    database_document.validation_version = "validation-v1"
+
+    helper_arguments = {}
+
+    def mock_read_verified_document(
+        db,
+        document_id,
+        *,
+        required_status="processing",
+        document=None,
+    ):
+        helper_arguments["document_id"] = document_id
+        helper_arguments["required_status"] = required_status
+        helper_arguments["document"] = document
+
+        return document, "Sanitized document text."
 
     monkeypatch.setattr(
         documents_api,
         "get_owned_document",
         lambda db, **kwargs: database_document,
     )
-    monkeypatch.setattr(
-        documents_api.document_storage,
-        "get_original_path",
-        lambda storage_key: document_path,
-    )
+
     monkeypatch.setattr(
         documents_api,
-        "extract_document_text",
-        lambda path: "Example extracted document text.",
+        "_read_verified_sanitized_document",
+        mock_read_verified_document,
+    )
+
+    def reject_original_extraction(*args, **kwargs):
+        raise AssertionError(
+            "The text API must never extract the original document."
+        )
+
+    monkeypatch.setattr(
+        "app.services.extraction_service.extract_document_text",
+        reject_original_extraction,
     )
 
     response = client.get(
@@ -647,8 +804,49 @@ def test_extract_document_text_returns_owned_document_text(
 
     assert response.status_code == 200
     assert response.json()["document_id"] == str(database_document.id)
-    assert response.json()["text"] == "Example extracted document text."
+    assert response.json()["filename"] == "report.pdf"
+    assert response.json()["text"] == "Sanitized document text."
 
+    assert helper_arguments["document_id"] == database_document.id
+    assert helper_arguments["required_status"] == "indexed"
+    assert helper_arguments["document"] is database_document
+
+
+def test_extract_document_text_rejects_document_not_yet_sanitized(
+    client,
+    monkeypatch,
+):
+    user = authenticate(client)
+    database_document = make_database_document(user.id)
+
+    helper_called = False
+
+    def mock_read_verified_document(*args, **kwargs):
+        nonlocal helper_called
+        helper_called = True
+        raise AssertionError(
+            "Sanitized content must not be read for an unprocessed document."
+        )
+
+    monkeypatch.setattr(
+        documents_api,
+        "get_owned_document",
+        lambda db, **kwargs: database_document,
+    )
+
+    monkeypatch.setattr(
+        documents_api,
+        "_read_verified_sanitized_document",
+        mock_read_verified_document,
+    )
+
+    response = client.get(
+        f"/api/documents/{database_document.id}/text"
+    )
+
+    assert response.status_code == 409
+    assert response.json()["error"]["code"] == "CONFLICT"
+    assert helper_called is False
 
 # ---------------------------------------------------------------------------
 # Secure document download tests
@@ -1381,3 +1579,203 @@ def test_processing_job_hides_unknown_error_details(
 
     assert "INTERNAL_DATABASE_FAILURE" not in response.text
     assert "Sensitive internal system details" not in response.text
+
+
+# ---------------------------------------------------------------------------
+# Real storage and file-validation API regression tests
+# ---------------------------------------------------------------------------
+
+def test_upload_with_real_storage_accepts_valid_pdf(
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    """Verify that a genuine PDF passes actual storage validation."""
+
+    user = authenticate(client)
+
+    original_dir = tmp_path / "original"
+    sanitized_dir = tmp_path / "sanitized"
+
+    monkeypatch.setattr(
+        documents_api.document_storage,
+        "original_dir",
+        original_dir,
+    )
+    monkeypatch.setattr(
+        documents_api.document_storage,
+        "sanitized_dir",
+        sanitized_dir,
+    )
+
+    database_document = make_database_document(user.id)
+    database_document.status = "queued"
+
+    database_calls = []
+    dispatch_calls = []
+
+    def mock_create_document_and_job(db, **kwargs):
+        database_calls.append(kwargs)
+
+        processing_job = SimpleNamespace(id=uuid4())
+
+        return database_document, processing_job
+
+    def mock_dispatch(**kwargs):
+        dispatch_calls.append(kwargs)
+
+    monkeypatch.setattr(
+        documents_api,
+        "create_owned_document_with_processing_job",
+        mock_create_document_and_job,
+    )
+    monkeypatch.setattr(
+        documents_api,
+        "dispatch_pending_document_jobs",
+        mock_dispatch,
+    )
+
+    pdf_content = make_valid_pdf_bytes()
+
+    response = client.post(
+        "/api/documents/upload",
+        headers=get_csrf_headers(client),
+        files={
+            "file": (
+                "valid-report.pdf",
+                pdf_content,
+                "application/pdf",
+            )
+        },
+    )
+
+    assert response.status_code == 201
+
+    assert len(database_calls) == 1
+    assert database_calls[0]["owner_id"] == user.id
+    assert database_calls[0]["original_filename"] == "valid-report.pdf"
+    assert database_calls[0]["file_size_bytes"] == len(pdf_content)
+
+    storage_key = database_calls[0]["storage_key"]
+    saved_file = original_dir / storage_key
+
+    assert saved_file.is_file()
+    assert saved_file.read_bytes() == pdf_content
+
+    assert dispatch_calls == [{"batch_size": 10}]
+
+
+def test_upload_with_real_storage_rejects_malformed_pdf(
+    client,
+    monkeypatch,
+    tmp_path,
+):
+    """Verify that malformed PDFs never reach database creation or dispatch."""
+
+    authenticate(client)
+
+    original_dir = tmp_path / "original"
+    sanitized_dir = tmp_path / "sanitized"
+
+    monkeypatch.setattr(
+        documents_api.document_storage,
+        "original_dir",
+        original_dir,
+    )
+    monkeypatch.setattr(
+        documents_api.document_storage,
+        "sanitized_dir",
+        sanitized_dir,
+    )
+
+    database_called = False
+    dispatch_called = False
+
+    def reject_database_creation(db, **kwargs):
+        nonlocal database_called
+        database_called = True
+
+        raise AssertionError(
+            "Database creation must not run for an invalid PDF."
+        )
+
+    def reject_dispatch(**kwargs):
+        nonlocal dispatch_called
+        dispatch_called = True
+
+        raise AssertionError(
+            "Queue dispatch must not run for an invalid PDF."
+        )
+
+    monkeypatch.setattr(
+        documents_api,
+        "create_owned_document_with_processing_job",
+        reject_database_creation,
+    )
+    monkeypatch.setattr(
+        documents_api,
+        "dispatch_pending_document_jobs",
+        reject_dispatch,
+    )
+
+    malformed_pdf = (
+        b"%PDF-1.7\n"
+        b"This is not a structurally valid PDF.\n"
+        b"%%EOF"
+    )
+
+    response = client.post(
+        "/api/documents/upload",
+        headers=get_csrf_headers(client),
+        files={
+            "file": (
+                "malformed-report.pdf",
+                malformed_pdf,
+                "application/pdf",
+            )
+        },
+    )
+
+    assert response.status_code == 400
+
+    assert response.json()["error"]["message"] == (
+        "Uploaded file is invalid or unsupported."
+    )
+
+    assert "malformed-report.pdf" not in response.text
+    assert "PDF" not in response.text
+
+    assert database_called is False
+    assert dispatch_called is False
+
+    assert not list(original_dir.glob("*.pdf"))
+    assert not list(original_dir.glob("*.uploading"))
+
+def test_get_document_index_compatibility_does_not_require_csrf(
+    client,
+    monkeypatch,
+):
+    user = authenticate(client)
+    database_document = make_database_document(user.id)
+
+    monkeypatch.setattr(
+        documents_api,
+        "get_owned_document",
+        lambda db, **kwargs: database_document,
+    )
+
+    monkeypatch.setattr(
+        documents_api,
+        "check_document_index_compatibility",
+        lambda db, document_id: SimpleNamespace(
+            document_id=str(document_id),
+            status="current",
+            active_generation_id="generation-123",
+        ),
+    )
+
+    response = client.get(
+        f"/api/documents/{database_document.id}/index-compatibility"
+    )
+
+    assert response.status_code == 200

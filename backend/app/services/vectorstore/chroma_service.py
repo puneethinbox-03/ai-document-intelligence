@@ -97,15 +97,18 @@ def search_chunks(
     )
 
 
+
 def get_chunks(
     chunk_ids: Optional[List[str]] = None,
     include_embeddings: bool = False,
+    where: Optional[dict] = None,
 ):
     """
     Retrieve stored chunks.
 
     If chunk_ids are provided, retrieve only those chunks.
-    Otherwise retrieve all chunks.
+    If where is provided, retrieve only chunks matching
+    the supplied metadata filter.
 
     Embeddings are returned only when include_embeddings=True.
     """
@@ -123,12 +126,15 @@ def get_chunks(
     if chunk_ids:
         return collection.get(
             ids=chunk_ids,
+            where=where,
             include=include,
         )
 
     return collection.get(
+        where=where,
         include=include,
     )
+
 
 
 def delete_chunks(

@@ -9,6 +9,12 @@ class DocumentResponse(BaseModel):
     file_type: str
     file_size: int
     status: str
+    index_compatibility_status: str = "current"
+
+class DocumentIndexCompatibilityResponse(BaseModel):
+    document_id: str
+    index_compatibility_status: str
+    active_generation_id: str | None
 
 
 class DocumentTextResponse(BaseModel):
